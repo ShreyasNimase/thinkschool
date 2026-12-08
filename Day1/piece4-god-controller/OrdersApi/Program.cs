@@ -1,12 +1,18 @@
 using Microsoft.EntityFrameworkCore;
 using OrdersApi.Data;
 using OrdersApi.Models;
+using OrdersApi.Repositories;
+using OrdersApi.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
 var connectionString = builder.Configuration.GetConnectionString("Orders") ?? "Data Source=orders.db";
 
 builder.Services.AddDbContext<AppDbContext>(options => options.UseSqlite(connectionString));
+builder.Services.AddScoped<IOrderRepository, EfOrderRepository>();
+builder.Services.AddScoped<IOrderService, OrderService>();
+builder.Services.AddSingleton<IAuditLog, FileAuditLog>();
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddControllers();
 
 var app = builder.Build();
