@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using OrdersApi.Models;
 using OrdersApi.Repositories;
 using OrdersApi.Services;
+using OrdersApi.Services.Coupons;
 
 namespace OrdersApi.Tests;
 
@@ -12,11 +13,23 @@ public class OrderServiceTests
     private readonly FakeOrderRepository _repository = new(
         new Product { Id = 1, Name = "Wireless Mouse", Sku = "MS-002", Price = 24.50m, Stock = 500 });
 
-    private OrderService CreateService() => new(
-        _repository,
-        new FakeAuditLog(),
-        new FixedTimeProvider(Now),
-        NullLogger<OrderService>.Instance);
+    private OrderService CreateService()
+    {
+        var timeProvider = new FixedTimeProvider(Now);
+        ICoupon[] coupons =
+        [
+            new Save10Coupon(),
+            new Welcome5Coupon(_repository),
+            new FreeShipCoupon(),
+            new PromoCoupon(timeProvider)
+        ];
+        return new OrderService(
+            _repository,
+            coupons,
+            new FakeAuditLog(),
+            timeProvider,
+            NullLogger<OrderService>.Instance);
+    }
 
     [Fact]
     public async Task Pickup_without_address_succeeds_with_zero_tax()
