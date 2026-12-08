@@ -3,8 +3,11 @@ using OrdersApi.Data;
 using OrdersApi.Models;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var connectionString = builder.Configuration.GetConnectionString("Orders") ?? "Data Source=orders.db";
+
+builder.Services.AddDbContext<AppDbContext>(options => options.UseSqlite(connectionString));
 builder.Services.AddControllers();
-builder.Services.AddDbContext<AppDbContext>(o => o.UseSqlite("Data Source=orders.db"));
 
 var app = builder.Build();
 
@@ -12,18 +15,21 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
+
     if (!db.Products.Any())
     {
         db.Products.AddRange(
-            new Product { Name = "Keyboard", Price = 49.99m, Stock = 20 },
-            new Product { Name = "Mouse", Price = 19.99m, Stock = 50 },
-            new Product { Name = "Monitor", Price = 199.99m, Stock = 5 },
-            new Product { Name = "USB Cable", Price = 4.99m, Stock = 100 });
+            new Product { Name = "Mechanical Keyboard", Sku = "KB-001", Price = 89.99m, Stock = 25 },
+            new Product { Name = "Wireless Mouse", Sku = "MS-002", Price = 24.50m, Stock = 100 },
+            new Product { Name = "27\" Monitor", Sku = "MN-003", Price = 279.00m, Stock = 8 },
+            new Product { Name = "USB-C Hub", Sku = "HB-004", Price = 39.95m, Stock = 0 },
+            new Product { Name = "Laptop Stand", Sku = "LS-005", Price = 45.00m, Stock = 40, IsActive = false });
         db.SaveChanges();
     }
 }
 
 app.MapControllers();
+
 app.Run();
 
-public partial class Program { }
+public partial class Program;

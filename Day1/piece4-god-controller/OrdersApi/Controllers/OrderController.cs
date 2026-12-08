@@ -1,241 +1,324 @@
+using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using OrdersApi.Data;
 using OrdersApi.Models;
 
-namespace OrdersApi.Controllers
-{
-    [ApiController]
-    [Route("api/orders")]
-    public class OrderController : ControllerBase
-    {
-        private AppDbContext db;
+namespace OrdersApi.Controllers;
 
-        public OrderController(AppDbContext context)
+[Route("api/orders")]
+public class OrderController : Controller
+{
+    private readonly AppDbContext _db;
+    private readonly ILogger<OrderController> _logger;
+
+    public OrderController(AppDbContext db, ILogger<OrderController> logger)
+    {
+        _db = db;
+        _logger = logger;
+    }
+
+    [HttpPost]
+    public async Task<object> Post([FromBody] CreateOrderRequest request)
+    {
+        if (request == null)
         {
-            db = context;
+            return BadRequest(new { error = "Request body is required" });
         }
 
-        [HttpPost]
-        public async Task<object> CreateOrder([FromBody] CreateOrderRequest request)
+        var email = request.CustomerEmail;
+        if (string.IsNullOrWhiteSpace(email))
         {
-            var errors = new List<string>();
-            decimal subtotal = 0;
-            decimal discount = 0;
-            decimal total = 0;
-            var order = new Order();
-            var orderItems = new List<OrderItem>();
-            var products = new List<Product>();
+            return BadRequest(new { error = "Customer email is required" });
+        }
+        email = email.Trim().ToLower();
+        if (email.Length > 320)
+        {
+            return BadRequest(new { error = "Customer email is too long" });
+        }
+        if (!email.Contains("@") || email.StartsWith("@") || email.EndsWith("@"))
+        {
+            return BadRequest(new { error = "Customer email is invalid" });
+        }
+        var domain = email.Substring(email.IndexOf("@") + 1);
+        if (!domain.Contains(".") || domain.StartsWith(".") || domain.EndsWith("."))
+        {
+            return BadRequest(new { error = "Customer email is invalid" });
+        }
+        if (email.Contains(" ") || email.Count(c => c == '@') > 1)
+        {
+            return BadRequest(new { error = "Customer email is invalid" });
+        }
 
-            // validation
-            if (request == null)
+        string? name = null;
+        if (!string.IsNullOrWhiteSpace(request.CustomerName))
+        {
+            name = request.CustomerName.Trim();
+            if (name.Length > 100)
             {
-                Response.StatusCode = 400;
-                return "bad request";
+                name = name.Substring(0, 100);
             }
+        }
 
-            if (request.CustomerName == "" || request.CustomerName.Length < 2)
+        if (request.Items == null || request.Items.Count == 0)
+        {
+            return BadRequest(new { error = "Order must contain at least one item" });
+        }
+        if (request.Items.Count > 50)
+        {
+            return BadRequest(new { error = "Order cannot contain more than 50 items" });
+        }
+
+        var merged = new List<OrderLineDto>();
+        foreach (var line in request.Items)
+        {
+            if (line == null)
             {
-                errors.Add("customer name invalid");
+                return BadRequest(new { error = "Order item cannot be null" });
             }
-            if (request.CustomerEmail == null || !request.CustomerEmail.Contains("@"))
+            if (line.ProductId <= 0)
             {
-                errors.Add("email invalid");
+                return BadRequest(new { error = "Invalid product id: " + line.ProductId });
             }
-            if (request.Items == null || request.Items.Count == 0)
+            if (line.Quantity <= 0)
             {
-                errors.Add("no items");
+                return BadRequest(new { error = "Quantity must be greater than zero for product " + line.ProductId });
+            }
+            if (line.Quantity > 100)
+            {
+                return BadRequest(new { error = "Quantity cannot exceed 100 for product " + line.ProductId });
+            }
+            var existing = merged.FirstOrDefault(m => m.ProductId == line.ProductId);
+            if (existing != null)
+            {
+                existing.Quantity += line.Quantity;
             }
             else
             {
-                if (request.Items.Count > 20)
-                {
-                    errors.Add("too many items");
-                }
-                for (int i = 0; i < request.Items.Count; i++)
-                {
-                    if (request.Items[i].Quantity <= 0)
-                    {
-                        errors.Add("item " + i + " quantity invalid");
-                    }
-                    if (request.Items[i].Quantity > 100)
-                    {
-                        errors.Add("item " + i + " quantity too large");
-                    }
-                }
+                merged.Add(new OrderLineDto { ProductId = line.ProductId, Quantity = line.Quantity });
             }
-            if (errors.Count > 0)
-            {
-                Response.StatusCode = 400;
-                return new { errors = errors };
-            }
+        }
 
-            // stock check and pricing
-            foreach (var item in request.Items)
+        var shippingMethod = (request.ShippingMethod ?? "standard").Trim().ToLower();
+        if (shippingMethod != "standard" && shippingMethod != "express" && shippingMethod != "pickup")
+        {
+            return BadRequest(new { error = "Unknown shipping method: " + shippingMethod });
+        }
+
+        string? shippingAddress = null;
+        if (shippingMethod != "pickup")
+        {
+            if (request.Address == null)
+            {
+                return BadRequest(new { error = "Address is required for delivery" });
+            }
+            if (string.IsNullOrWhiteSpace(request.Address.Line1))
+            {
+                return BadRequest(new { error = "Address line 1 is required" });
+            }
+            if (string.IsNullOrWhiteSpace(request.Address.City))
+            {
+                return BadRequest(new { error = "City is required" });
+            }
+            if (string.IsNullOrWhiteSpace(request.Address.PostalCode))
+            {
+                return BadRequest(new { error = "Postal code is required" });
+            }
+            if (string.IsNullOrWhiteSpace(request.Address.Country) || request.Address.Country.Trim().Length != 2)
+            {
+                return BadRequest(new { error = "Country must be a 2-letter code" });
+            }
+            shippingAddress = request.Address.Line1.Trim()
+                + (string.IsNullOrWhiteSpace(request.Address.Line2) ? "" : ", " + request.Address.Line2.Trim())
+                + ", " + request.Address.City.Trim()
+                + " " + request.Address.PostalCode.Trim()
+                + ", " + request.Address.Country.Trim().ToUpper();
+        }
+
+        var products = new Dictionary<int, Product>();
+        foreach (var line in merged)
+        {
+            var product = _db.Products.FirstOrDefault(p => p.Id == line.ProductId);
+            if (product == null)
+            {
+                return NotFound(new { error = "Product not found: " + line.ProductId });
+            }
+            if (!product.IsActive)
+            {
+                return BadRequest(new { error = "Product is no longer available: " + product.Name });
+            }
+            products[line.ProductId] = product;
+        }
+
+        for (int i = 0; i < merged.Count - 1; i++)
+        {
+            var line = merged[i];
+            var product = products[line.ProductId];
+            if (product.Stock < line.Quantity)
+            {
+                return Conflict(new { error = "Insufficient stock for " + product.Name, available = product.Stock });
+            }
+        }
+
+        decimal subtotal = 0;
+        var orderItems = new List<OrderItem>();
+        foreach (var line in merged)
+        {
+            var product = products[line.ProductId];
+            var unitPrice = product.Price;
+            if (line.Quantity >= 10)
+            {
+                unitPrice = Math.Round(unitPrice * 0.95m, 2);
+            }
+            var lineTotal = unitPrice * line.Quantity;
+            subtotal += lineTotal;
+            orderItems.Add(new OrderItem
+            {
+                ProductId = product.Id,
+                Quantity = line.Quantity,
+                UnitPrice = unitPrice,
+                LineTotal = lineTotal
+            });
+        }
+
+        decimal discount = 0;
+        bool freeShipping = false;
+        string? coupon = null;
+        if (!string.IsNullOrWhiteSpace(request.CouponCode))
+        {
+            coupon = request.CouponCode.Trim().ToUpper();
+            if (coupon == "SAVE10")
+            {
+                if (subtotal < 50)
+                {
+                    return BadRequest(new { error = "SAVE10 requires a subtotal of at least 50" });
+                }
+                discount = Math.Round(subtotal * 0.10m, 2);
+            }
+            else if (coupon == "WELCOME5")
+            {
+                var hasOrders = _db.Orders.Any(o => o.CustomerEmail == email);
+                if (hasOrders)
+                {
+                    return BadRequest(new { error = "WELCOME5 is only valid on a first order" });
+                }
+                discount = 5m;
+            }
+            else if (coupon == "FREESHIP")
+            {
+                freeShipping = true;
+            }
+            else if (coupon.StartsWith("PROMO-"))
             {
                 try
                 {
-                    var product = db.Products.Where(p => p.Id == item.ProductId).FirstOrDefault();
-                    if (product.Stock <= item.Quantity)
+                    var expiry = DateTime.ParseExact(coupon.Substring(6), "yyyyMMdd", CultureInfo.InvariantCulture);
+                    if (expiry >= DateTime.UtcNow.Date)
                     {
-                        Response.StatusCode = 409;
-                        return "not enough stock for " + product.Name;
-                    }
-                    products.Add(product);
-                    orderItems.Add(new OrderItem
-                    {
-                        ProductId = product.Id,
-                        Quantity = item.Quantity,
-                        UnitPrice = product.Price
-                    });
-                    subtotal = subtotal + (product.Price * item.Quantity);
-                }
-                catch
-                {
-                }
-            }
-
-            // discount
-            if (subtotal > 500)
-            {
-                discount = subtotal * 0.15m;
-            }
-            else if (subtotal > 200)
-            {
-                discount = subtotal * 0.10m;
-            }
-            else if (subtotal > 100)
-            {
-                discount = subtotal * 0.05m;
-            }
-
-            if (request.CouponCode != null && request.CouponCode != "")
-            {
-                try
-                {
-                    if (request.CouponCode.ToUpper() == "WELCOME10")
-                    {
-                        discount = discount + (subtotal * 0.10m);
-                    }
-                    else if (request.CouponCode.ToUpper() == "FREESHIP")
-                    {
-                        discount = discount + 5;
-                    }
-                    else if (request.CouponCode.ToUpper() == "VIP20")
-                    {
-                        discount = discount + (subtotal * 0.20m);
+                        discount = Math.Round(subtotal * 0.15m, 2);
                     }
                 }
-                catch
-                {
-                }
+                catch { }
             }
-
-            if (discount > subtotal)
+            else
             {
-                discount = subtotal;
+                return BadRequest(new { error = "Invalid coupon code" });
             }
-            total = subtotal - discount;
-            decimal tax = total * 0.18m;
-            total = total + tax;
-            if (total < 50)
-            {
-                total = total + 7.5m;
-            }
-
-            // save
-            order.CustomerName = request.CustomerName;
-            order.CustomerEmail = request.CustomerEmail;
-            order.CreatedAt = DateTime.Now;
-            order.Subtotal = subtotal;
-            order.Discount = discount;
-            order.Total = total;
-            order.Status = "NEW";
-            order.Items = orderItems;
-
-            try
-            {
-                db.Orders.Add(order);
-                db.SaveChanges();
-
-                for (int i = 0; i < products.Count; i++)
-                {
-                    products[i].Stock = products[i].Stock - request.Items[i].Quantity;
-                }
-                db.SaveChanges();
-            }
-            catch
-            {
-            }
-
-            Console.WriteLine("Order " + order.Id + " received for " + order.CustomerEmail);
-
-            Response.StatusCode = 201;
-            return new { id = order.Id, total = total, status = order.Status };
         }
-
-        [HttpPost("quote")]
-        public object GetQuote([FromBody] CreateOrderRequest request)
+        if (discount > subtotal)
         {
-            decimal subtotal = 0;
-            decimal discount = 0;
-            foreach (var item in request.Items)
-            {
-                var product = db.Products.Find(item.ProductId);
-                subtotal = subtotal + (product.Price * item.Quantity);
-            }
-            if (subtotal > 500)
-            {
-                discount = subtotal * 0.15m;
-            }
-            else if (subtotal > 200)
-            {
-                discount = subtotal * 0.10m;
-            }
-            else if (subtotal > 100)
-            {
-                discount = subtotal * 0.05m;
-            }
-            var total = (subtotal - discount) * 1.18m;
-            return new { subtotal = subtotal, discount = discount, total = total };
+            discount = subtotal;
         }
 
-        [HttpGet("{id}")]
-        public object GetOrder(int id)
+        decimal shipping = 0;
+        if (shippingMethod == "standard")
         {
-            var order = db.Orders.Include(o => o.Items).Where(o => o.Id == id).FirstOrDefault();
-            if (order == null)
-            {
-                Response.StatusCode = 404;
-                return "not found";
-            }
-            return order;
+            shipping = subtotal - discount >= 100 ? 0 : 7.99m;
+        }
+        else if (shippingMethod == "express")
+        {
+            shipping = 19.99m;
+        }
+        if (freeShipping)
+        {
+            shipping = 0;
         }
 
-        [HttpGet]
-        public object GetOrders(int page = 1, int pageSize = 10)
+        decimal taxRate;
+        var country = request.Address.Country.Trim().ToUpper();
+        if (country == "US")
         {
-            var list = db.Orders.OrderBy(o => o.Id).Skip(page * pageSize).Take(pageSize).ToList();
-            return list;
+            taxRate = 0.07m;
+        }
+        else if (country == "GB")
+        {
+            taxRate = 0.20m;
+        }
+        else if (country == "DE" || country == "FR")
+        {
+            taxRate = 0.19m;
+        }
+        else
+        {
+            taxRate = 0m;
+        }
+        var tax = Math.Round((subtotal - discount + shipping) * taxRate, 2);
+        var total = subtotal - discount + shipping + tax;
+
+        var order = new Order
+        {
+            CustomerEmail = email,
+            CustomerName = name,
+            ShippingAddress = shippingAddress,
+            CouponCode = coupon,
+            Subtotal = subtotal,
+            Discount = discount,
+            Shipping = shipping,
+            Tax = tax,
+            Total = total,
+            Status = "Pending",
+            CreatedAt = DateTime.UtcNow,
+            Items = orderItems
+        };
+        _db.Orders.Add(order);
+
+        foreach (var line in merged)
+        {
+            products[line.ProductId].Stock -= line.Quantity;
         }
 
-        [HttpPost("{id}/cancel")]
-        public async Task<object> CancelOrder(int id)
+        try
         {
-            var order = db.Orders.Include(o => o.Items).FirstOrDefault(o => o.Id == id);
-            if (order.Status == "CANCELLED")
-            {
-                Response.StatusCode = 400;
-                return "already cancelled";
-            }
-            foreach (var item in order.Items)
-            {
-                var product = db.Products.Find(item.ProductId);
-                product.Stock = product.Stock + item.Quantity;
-            }
-            order.Status = "CANCELLED";
-            db.SaveChanges();
-            return "ok";
+            _db.SaveChanges();
         }
+        catch { }
+
+        try
+        {
+            await Task.Run(() => System.IO.File.AppendAllText("orders-audit.log",
+                DateTime.UtcNow.ToString("o") + " order=" + order.Id + " email=" + email + " total=" + total + Environment.NewLine));
+        }
+        catch { }
+
+        try
+        {
+            _logger.LogInformation("Sending confirmation for order " + order.Id + " to " + email);
+            await Task.Delay(50);
+            order.Status = "Confirmed";
+            _db.SaveChanges();
+        }
+        catch { }
+
+        return StatusCode(201, new
+        {
+            id = order.Id,
+            status = order.Status,
+            customerEmail = order.CustomerEmail,
+            subtotal = order.Subtotal,
+            discount = order.Discount,
+            shipping = order.Shipping,
+            tax = order.Tax,
+            total = order.Total,
+            items = order.Items.Select(i => new { i.ProductId, i.Quantity, i.UnitPrice, i.LineTotal })
+        });
     }
 }

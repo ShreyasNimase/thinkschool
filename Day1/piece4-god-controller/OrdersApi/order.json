@@ -1,9 +1,0 @@
-{
-  "customerName": "Asha",
-  "customerEmail": "asha@example.com",
-  "couponCode": "",
-  "items": [
-    { "productId": 1, "quantity": 2 },
-    { "productId": 2, "quantity": 1 }
-  ]
-}
